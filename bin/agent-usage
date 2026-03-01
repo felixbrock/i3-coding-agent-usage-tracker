@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEFAULT_CONFIG="${HOME}/.config/agent-usage/accounts.json"
+CONFIG_PATH="${AGENT_USAGE_CONFIG:-$DEFAULT_CONFIG}"
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "error: required command not found: $1" >&2
+    exit 1
+  fi
+}
+
+progress_bar() {
+  local pct="$1"
+  local width="${2:-18}"
+  local filled
+  filled=$(awk -v p="$pct" -v w="$width" 'BEGIN { printf "%d", (p*w/100)+0.5 }')
+  ((filled < 0)) && filled=0
+  ((filled > width)) && filled="$width"
+
+  local empty=$((width - filled))
+  local bar=""
+  local i
+  for ((i=0; i<filled; i++)); do bar+="#"; done
+  for ((i=0; i<empty; i++)); do bar+="-"; done
+  printf "%s" "$bar"
+}
+
+fetch_claude_account() {
+  local account_json="$1"
+
+  local name token token_env token_file token_jq endpoint
+  name=$(jq -r '.name' <<<"$account_json")
+  token=$(jq -r '.token // empty' <<<"$account_json")
+  token_env=$(jq -r '.token_env // empty' <<<"$account_json")
+  token_file=$(jq -r '.token_file // empty' <<<"$account_json")
+  token_jq=$(jq -r '.token_jq // ".claudeAiOauth.accessToken"' <<<"$account_json")
+  endpoint=$(jq -r '.endpoint // "https://api.anthropic.com/api/oauth/usage"' <<<"$account_json")
+
+  if [[ -z "$token" && -n "$token_env" ]]; then
+    token="${!token_env:-}"
+  fi
+  if [[ -z "$token" && -n "$token_file" && -f "$token_file" ]]; then
+    token=$(jq -r "$token_jq // empty" "$token_file" 2>/dev/null || true)
+  fi
+  [[ "$token" == "null" ]] && token=""
+
+  if [[ -z "$token" ]]; then
+    echo -e "${name}\tclaude\t0\t0\t\tmissing_token"
+    return
+  fi
+
+  local payload
+  if ! payload=$(curl -fsS "$endpoint" \
+      -H "authorization: Bearer $token" \
+      -H "accept: application/json" \
+      -H "anthropic-beta: oauth-2025-04-20"); then
+    echo -e "${name}\tclaude\t0\t0\t\trequest_failed"
+    return
+  fi
+
+  local used_pct reset_at
+  used_pct=$(jq -r '.five_hour // null | if . == null then 0 else .utilization // 0 end' <<<"$payload")
+  reset_at=$(jq -r '.five_hour // null | if . == null then "" else .resets_at // "" end' <<<"$payload")
+
+  if ! [[ "$used_pct" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    used_pct=0
+  fi
+
+  local left_pct
+  left_pct=$(awk -v u="$used_pct" 'BEGIN { v=100-u; if (v<0) v=0; printf "%.2f", v }')
+
+  # Format reset_at to a shorter form if it's an ISO timestamp
+  local reset_short="$reset_at"
+  if [[ "$reset_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]; then
+    reset_short=$(date -d "$reset_at" '+%H:%M' 2>/dev/null || echo "$reset_at")
+  fi
+
+  echo -e "${name}\tclaude\t${used_pct}\t${left_pct}\t${reset_short}\tok"
+}
+
+fetch_codex_account() {
+  local account_json="$1"
+
+  local name auth_mode auth_file
+  name=$(jq -r '.name' <<<"$account_json")
+  auth_mode=$(jq -r '.auth_mode // "api_key"' <<<"$account_json")
+  auth_file=$(jq -r '.auth_file // empty' <<<"$account_json")
+
+  if [[ "$auth_mode" == "chatgpt" ]]; then
+    # ChatGPT OAuth — use wham/usage endpoint
+    if [[ -z "$auth_file" || ! -f "$auth_file" ]]; then
+      echo -e "${name}\tcodex\t0\t0\t\tmissing_auth"
+      return
+    fi
+
+    local token account_id
+    token=$(jq -r '.tokens.access_token // empty' "$auth_file" 2>/dev/null || true)
+    account_id=$(jq -r '.tokens.account_id // empty' "$auth_file" 2>/dev/null || true)
+
+    if [[ -z "$token" ]]; then
+      echo -e "${name}\tcodex\t0\t0\t\tmissing_token"
+      return
+    fi
+
+    local payload
+    if ! payload=$(curl -fsS "https://chatgpt.com/backend-api/wham/usage" \
+        -H "Authorization: Bearer $token" \
+        -H "ChatGPT-Account-Id: $account_id" \
+        -H "User-Agent: codex-cli" \
+        -H "Accept: application/json"); then
+      echo -e "${name}\tcodex\t0\t0\t\trequest_failed"
+      return
+    fi
+
+    local used_pct reset_epoch
+    used_pct=$(jq -r '.rate_limit.primary_window.used_percent // 0' <<<"$payload")
+    reset_epoch=$(jq -r '.rate_limit.primary_window.reset_at // 0' <<<"$payload")
+
+    if ! [[ "$used_pct" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      used_pct=0
+    fi
+
+    local left_pct
+    left_pct=$(awk -v u="$used_pct" 'BEGIN { v=100-u; if (v<0) v=0; printf "%.2f", v }')
+
+    local reset_short=""
+    if [[ "$reset_epoch" != "0" && "$reset_epoch" != "null" ]]; then
+      reset_short=$(date -d "@$reset_epoch" '+%H:%M' 2>/dev/null || echo "")
+    fi
+
+    echo -e "${name}\tcodex\t${used_pct}\t${left_pct}\t${reset_short}\tok"
+    return
+  fi
+
+  # API key mode — use OpenAI costs endpoint via codex-api-usage
+  local command
+  command=$(jq -r '.command // empty' <<<"$account_json")
+
+  if [[ -z "$command" ]]; then
+    return
+  fi
+
+  local payload
+  if ! payload=$(bash -lc "$command"); then
+    echo -e "${name}\tcodex\t-\t-\t\tcommand_failed"
+    return
+  fi
+
+  local used limit reset_at
+  used=$(jq -r '.used // 0' <<<"$payload")
+  limit=$(jq -r '.limit // 100' <<<"$payload")
+  reset_at=$(jq -r '.reset_at // ""' <<<"$payload")
+
+  if ! [[ "$used" =~ ^[0-9]+([.][0-9]+)?$ ]]; then used=0; fi
+  if ! [[ "$limit" =~ ^[0-9]+([.][0-9]+)?$ ]] || awk -v l="$limit" 'BEGIN { exit !(l<=0) }'; then limit=100; fi
+
+  local used_pct left_pct
+  used_pct=$(awk -v u="$used" -v l="$limit" 'BEGIN { printf "%.2f", (u/l)*100 }')
+  left_pct=$(awk -v u="$used" -v l="$limit" 'BEGIN { v=100-(u/l)*100; if (v<0) v=0; printf "%.2f", v }')
+
+  echo -e "${name}\tcodex\t${used_pct}\t${left_pct}\t${reset_at}\tok"
+}
+
+collect_rows() {
+  require_cmd jq
+  require_cmd curl
+
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    echo "error: config not found at $CONFIG_PATH" >&2
+    exit 1
+  fi
+
+  local count
+  count=$(jq '.accounts | length' "$CONFIG_PATH")
+  if [[ "$count" -eq 0 ]]; then
+    echo "error: no accounts configured in $CONFIG_PATH" >&2
+    exit 1
+  fi
+
+  local i account type
+  for ((i=0; i<count; i++)); do
+    account=$(jq -c ".accounts[$i]" "$CONFIG_PATH")
+    type=$(jq -r '.type' <<<"$account")
+
+    case "$type" in
+      claude)  fetch_claude_account "$account" ;;
+      codex)   fetch_codex_account "$account" ;;
+      *)
+        local name
+        name=$(jq -r '.name // "unknown"' <<<"$account")
+        echo -e "${name}\t${type}\t-\t-\t\tunsupported_type"
+        ;;
+    esac
+  done
+}
+
+print_report() {
+  local rows="$1"
+
+  printf "%-18s %-8s %8s %8s %8s %-20s %s\n" "Account" "Type" "Used%" "Left%" "Bar" "Reset" "Status"
+  printf "%-18s %-8s %8s %8s %8s %-20s %s\n" "------------------" "--------" "--------" "--------" "--------" "--------------------" "------"
+
+  while IFS=$'\t' read -r name type used left reset status; do
+    [[ -z "$name" ]] && continue
+
+    local bar_str used_str left_str
+    if [[ "$used" == "-" ]]; then
+      bar_str="---"
+      used_str="-"
+      left_str="-"
+    else
+      bar_str=$(progress_bar "$used" 8)
+      used_str=$(printf "%.1f%%" "$used")
+      left_str=$(printf "%.1f%%" "$left")
+    fi
+
+    printf "%-18s %-8s %8s %8s %8s %-20s %s\n" \
+      "$name" "$type" "$used_str" "$left_str" "$bar_str" "${reset:-n/a}" "$status"
+  done <<<"$rows"
+}
+
+main() {
+  local rows
+  rows=$(collect_rows)
+  print_report "$rows"
+}
+
+main "$@"

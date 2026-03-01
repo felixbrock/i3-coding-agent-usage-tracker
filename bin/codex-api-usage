@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Returns JSON that agent-usage can consume:
+# {"used": <number>, "limit": <number>, "window": "monthly", "reset_at": "<ISO8601>"}
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "error: jq is required" >&2
+  exit 1
+fi
+if ! command -v curl >/dev/null 2>&1; then
+  echo "error: curl is required" >&2
+  exit 1
+fi
+
+AUTH_FILE="${HOME}/.codex/auth.json"
+OPENAI_API_KEY="${OPENAI_API_KEY:-}"
+MONTHLY_BUDGET_USD="${MONTHLY_BUDGET_USD:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --auth-file)
+      AUTH_FILE="${2:-}"
+      shift 2
+      ;;
+    --budget)
+      MONTHLY_BUDGET_USD="${2:-}"
+      shift 2
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$OPENAI_API_KEY" && -f "$AUTH_FILE" ]]; then
+  OPENAI_API_KEY=$(jq -r '.OPENAI_API_KEY // empty' "$AUTH_FILE" 2>/dev/null || true)
+fi
+
+if [[ -z "$OPENAI_API_KEY" ]]; then
+  echo "error: OPENAI_API_KEY is required (env or --auth-file)" >&2
+  exit 1
+fi
+if [[ -z "$MONTHLY_BUDGET_USD" ]]; then
+  echo "error: MONTHLY_BUDGET_USD is required" >&2
+  exit 1
+fi
+
+month_start_epoch=$(date -u -d "$(date -u +%Y-%m-01)" +%s)
+now_epoch=$(date -u +%s)
+reset_at=$(date -u -d "$(date -u +%Y-%m-01) +1 month" +"%Y-%m-%dT00:00:00Z")
+
+payload=$(curl -fsS "https://api.openai.com/v1/organization/costs?start_time=${month_start_epoch}&end_time=${now_epoch}&bucket_width=1d" \
+  -H "Authorization: Bearer ${OPENAI_API_KEY}" \
+  -H "Content-Type: application/json")
+
+used=$(jq -r '[.data[]?.results[]?.amount?.value // 0] | add // 0' <<<"$payload")
+
+jq -n \
+  --argjson used "$used" \
+  --argjson limit "$MONTHLY_BUDGET_USD" \
+  --arg window "monthly" \
+  --arg reset_at "$reset_at" \
+  '{used: $used, limit: $limit, window: $window, reset_at: $reset_at}'

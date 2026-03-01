@@ -1,0 +1,16 @@
+{
+  "accounts": [
+    {
+      "name": "Claude",
+      "type": "claude",
+      "token_file": "~/.claude/.credentials.json",
+      "token_jq": ".claudeAiOauth.accessToken"
+    },
+    {
+      "name": "Codex",
+      "type": "codex",
+      "auth_mode": "chatgpt",
+      "auth_file": "~/.codex/auth.json"
+    }
+  ]
+}

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# i3blocks blocklet for agent-usage
+# Only outputs full_text and short_text — no color, so it inherits the user's theme
+set -euo pipefail
+
+CONFIG="${HOME}/.config/agent-usage/accounts.json"
+[[ -f "$CONFIG" ]] || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+command -v curl >/dev/null 2>&1 || exit 0
+
+count=$(jq '.accounts | length' "$CONFIG")
+[[ "$count" -eq 0 ]] && exit 0
+
+parts=()
+
+for ((i=0; i<count; i++)); do
+  account=$(jq -c ".accounts[$i]" "$CONFIG")
+  type=$(jq -r '.type' <<<"$account")
+  name=$(jq -r '.name' <<<"$account")
+
+  if [[ "$type" == "claude" ]]; then
+    token_file=$(jq -r '.token_file // empty' <<<"$account")
+    token_jq=$(jq -r '.token_jq // ".claudeAiOauth.accessToken"' <<<"$account")
+    token=""
+    if [[ -n "$token_file" && -f "$token_file" ]]; then
+      token=$(jq -r "$token_jq // empty" "$token_file" 2>/dev/null || true)
+    fi
+    [[ "$token" == "null" ]] && token=""
+    [[ -z "$token" ]] && continue
+
+    endpoint=$(jq -r '.endpoint // "https://api.anthropic.com/api/oauth/usage"' <<<"$account")
+    payload=$(curl -fsS "$endpoint" \
+      -H "authorization: Bearer $token" \
+      -H "accept: application/json" \
+      -H "anthropic-beta: oauth-2025-04-20" 2>/dev/null) || continue
+
+    used=$(jq -r '.five_hour.utilization // 0' <<<"$payload")
+    left=$(awk -v u="$used" 'BEGIN { v=100-u; if(v<0)v=0; printf "%.0f", v }')
+    parts+=("${name} ${left}%")
+
+  elif [[ "$type" == "codex" ]]; then
+    auth_mode=$(jq -r '.auth_mode // "api_key"' <<<"$account")
+
+    if [[ "$auth_mode" == "chatgpt" ]]; then
+      auth_file=$(jq -r '.auth_file // empty' <<<"$account")
+      [[ -z "$auth_file" || ! -f "$auth_file" ]] && continue
+
+      token=$(jq -r '.tokens.access_token // empty' "$auth_file" 2>/dev/null || true)
+      account_id=$(jq -r '.tokens.account_id // empty' "$auth_file" 2>/dev/null || true)
+      [[ -z "$token" ]] && continue
+
+      payload=$(curl -fsS "https://chatgpt.com/backend-api/wham/usage" \
+        -H "Authorization: Bearer $token" \
+        -H "ChatGPT-Account-Id: $account_id" \
+        -H "User-Agent: codex-cli" \
+        -H "Accept: application/json" 2>/dev/null) || continue
+
+      used=$(jq -r '.rate_limit.primary_window.used_percent // 0' <<<"$payload")
+      left=$(awk -v u="$used" 'BEGIN { v=100-u; if(v<0)v=0; printf "%.0f", v }')
+      parts+=("${name} ${left}%")
+    fi
+  fi
+done
+
+[[ ${#parts[@]} -eq 0 ]] && exit 0
+
+text=$(printf '%s' "${parts[0]}")
+for ((j=1; j<${#parts[@]}; j++)); do
+  text+=" | ${parts[j]}"
+done
+
+# i3blocks: line 1 = full_text, line 2 = short_text
+echo "$text"
+echo "$text"
